@@ -6422,6 +6422,95 @@ class ComputeManagerUnitTestCase(test.NoDBTestCase,
                       volume_id=volume_id),
             ])
 
+    def _get_detach_volume_bdms(self, instance):
+        def _bdm(bdm_id, volume_id, attachment_id, connection_info):
+            bdm = fake_block_device.fake_bdm_object(
+                self.context,
+                {'id': bdm_id, 'source_type': 'volume',
+                 'destination_type': 'volume', 'volume_id': volume_id,
+                 'device_name': '/dev/vdb', 'instance_uuid': instance.uuid,
+                 'connection_info': connection_info})
+            bdm.attachment_id = attachment_id
+            return bdm
+
+        empty_bdm = _bdm(1, uuids.volume, None, None)
+        bdm = _bdm(2, uuids.volume, uuids.attachment, '{"test": "test"}')
+        other_empty_bdm = _bdm(3, uuids.other_volume, None, None)
+        return empty_bdm, bdm, other_empty_bdm
+
+    @mock.patch.object(objects.BlockDeviceMapping,
+                       'get_by_volume_and_instance')
+    @mock.patch.object(objects.BlockDeviceMappingList, 'get_by_instance_uuid')
+    @mock.patch('nova.compute.manager.ComputeManager._detach_volume')
+    def test_detach_volume_by_attachment_id(self, mock_detach, mock_get_bdms,
+                                            mock_get_bdm):
+        instance = fake_instance.fake_instance_obj(self.context)
+        empty_bdm, bdm, other_empty_bdm = self._get_detach_volume_bdms(
+            instance)
+        mock_get_bdms.return_value = objects.BlockDeviceMappingList(
+            objects=[empty_bdm, bdm, other_empty_bdm])
+
+        with test.nested(
+            mock.patch.object(empty_bdm, 'destroy'),
+            mock.patch.object(other_empty_bdm, 'destroy'),
+        ) as (mock_destroy_empty, mock_destroy_other):
+            self.compute.detach_volume(self.context, uuids.volume, instance,
+                                       uuids.attachment)
+
+        mock_get_bdm.assert_not_called()
+        mock_detach.assert_called_once_with(self.context, bdm, instance,
+                                            attachment_id=uuids.attachment)
+        mock_destroy_empty.assert_called_once_with()
+        mock_destroy_other.assert_not_called()
+
+    @ddt.data(None, 'unknown-attachment-id')
+    @mock.patch.object(objects.BlockDeviceMapping,
+                       'get_by_volume_and_instance')
+    @mock.patch.object(objects.BlockDeviceMappingList, 'get_by_instance_uuid')
+    @mock.patch('nova.compute.manager.ComputeManager._detach_volume')
+    def test_detach_volume_attachment_id_no_bdm(self, attachment_id,
+                                                mock_detach, mock_get_bdms,
+                                                mock_get_bdm):
+        instance = fake_instance.fake_instance_obj(self.context)
+        empty_bdm, bdm, other_empty_bdm = self._get_detach_volume_bdms(
+            instance)
+        mock_get_bdms.return_value = objects.BlockDeviceMappingList(
+            objects=[empty_bdm, bdm, other_empty_bdm])
+        mock_get_bdm.return_value = empty_bdm
+
+        with mock.patch.object(empty_bdm, 'destroy') as mock_destroy_empty:
+            self.compute.detach_volume(self.context, uuids.volume, instance,
+                                       attachment_id)
+
+        mock_get_bdm.assert_called_once_with(self.context, uuids.volume,
+                                             instance.uuid)
+        mock_detach.assert_called_once_with(self.context, empty_bdm,
+                                            instance,
+                                            attachment_id=attachment_id)
+        mock_destroy_empty.assert_not_called()
+
+    @mock.patch.object(compute_utils, 'add_instance_fault_from_exc',
+                       new=mock.Mock())
+    @mock.patch.object(objects.BlockDeviceMappingList, 'get_by_instance_uuid')
+    @mock.patch('nova.compute.manager.ComputeManager._detach_volume',
+                side_effect=test.TestingException)
+    def test_detach_volume_by_attachment_id_fails(self, mock_detach,
+                                                  mock_get_bdms):
+        instance = fake_instance.fake_instance_obj(self.context)
+        empty_bdm, bdm, other_empty_bdm = self._get_detach_volume_bdms(
+            instance)
+        mock_get_bdms.return_value = objects.BlockDeviceMappingList(
+            objects=[empty_bdm, bdm, other_empty_bdm])
+
+        with mock.patch.object(empty_bdm, 'destroy') as mock_destroy_empty:
+            self.assertRaises(test.TestingException,
+                              self.compute.detach_volume, self.context,
+                              uuids.volume, instance, uuids.attachment)
+
+        mock_detach.assert_called_once_with(self.context, bdm, instance,
+                                            attachment_id=uuids.attachment)
+        mock_destroy_empty.assert_not_called()
+
     def test_detach_volume_evacuate(self):
         """For evacuate, terminate_connection is called with original host."""
         # TODO(lyarwood): Test DriverVolumeBlockDevice.driver_detach in

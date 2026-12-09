@@ -8485,10 +8485,37 @@ class ComputeManager(manager.Manager):
         """
         @utils.synchronized(instance.uuid)
         def do_detach_volume(context, volume_id, instance, attachment_id):
-            bdm = objects.BlockDeviceMapping.get_by_volume_and_instance(
-                    context, volume_id, instance.uuid)
+            # NOTE(leust): An attach request that dies while waiting for
+            # reserve_block_device_name can leave a second BDM of the volume
+            # without attachment_id and connection_info. The driver can't
+            # detach that one.
+            bdm = None
+            empty_bdms = []
+            if attachment_id:
+                bdms = objects.BlockDeviceMappingList.get_by_instance_uuid(
+                    context, instance.uuid)
+                for vol_bdm in bdms:
+                    if vol_bdm.volume_id != volume_id:
+                        continue
+                    if vol_bdm.attachment_id == attachment_id:
+                        bdm = vol_bdm
+                    elif not (vol_bdm.attachment_id or
+                              vol_bdm.connection_info):
+                        empty_bdms.append(vol_bdm)
+            if bdm is None:
+                bdm = objects.BlockDeviceMapping.get_by_volume_and_instance(
+                        context, volume_id, instance.uuid)
+                empty_bdms = []
+
             self._detach_volume(context, bdm, instance,
                                 attachment_id=attachment_id)
+
+            for empty_bdm in empty_bdms:
+                LOG.info('Deleting BDM %(bdm_id)s of volume %(volume_id)s, '
+                         'it has no attachment_id and no connection_info',
+                         {'bdm_id': empty_bdm.id, 'volume_id': volume_id},
+                         instance=instance)
+                empty_bdm.destroy()
 
         do_detach_volume(context, volume_id, instance, attachment_id)
 
