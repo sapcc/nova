@@ -231,6 +231,25 @@ class _TestBlockDeviceMappingObject(object):
             bdm.destroy()
             bdm_del.assert_called_once_with(self.context, values['id'])
 
+    @mock.patch.object(db, 'block_device_mapping_destroy_if_unattached',
+                       return_value=True)
+    def test_destroy_if_unattached(self, bdm_del):
+        bdm = objects.BlockDeviceMapping(context=self.context, id=1)
+        self.assertTrue(bdm.destroy_if_unattached())
+        bdm_del.assert_called_once_with(self.context, 1)
+
+    @mock.patch.object(db, 'block_device_mapping_destroy_if_unattached',
+                       return_value=False)
+    def test_destroy_if_unattached_attached(self, bdm_del):
+        bdm = objects.BlockDeviceMapping(context=self.context, id=1)
+        self.assertFalse(bdm.destroy_if_unattached())
+        bdm_del.assert_called_once_with(self.context, 1)
+
+    def test_destroy_if_unattached_already_destroyed(self):
+        bdm = objects.BlockDeviceMapping(context=self.context)
+        self.assertRaises(exception.ObjectActionError,
+                          bdm.destroy_if_unattached)
+
     def test_is_image_true(self):
         bdm = objects.BlockDeviceMapping(context=self.context,
                                          source_type='image')

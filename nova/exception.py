@@ -851,6 +851,12 @@ class VolumeBDMPathNotFound(VolumeBDMNotFound):
     msg_fmt = _("No volume Block Device Mapping at path: %(path)s")
 
 
+class VolumeAttachConflict(NovaException):
+    msg_fmt = _("Attaching volume %(volume_id)s conflicted with another "
+                "request.")
+    code = 409
+
+
 class DeviceDetachFailed(NovaException):
     msg_fmt = _("Device detach failed for %(device)s: %(reason)s")
 

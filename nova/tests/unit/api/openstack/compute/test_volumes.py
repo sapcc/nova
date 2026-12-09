@@ -740,6 +740,14 @@ class VolumeAttachTestsV21(test.NoDBTestCase):
         self.assertRaises(webob.exc.HTTPConflict, self.attachments.create,
                           self.req, FAKE_UUID, body=body)
 
+    @mock.patch.object(compute_api.API, 'attach_volume',
+                       side_effect=exception.VolumeAttachConflict(
+                           volume_id=FAKE_UUID_A))
+    def test_attach_volume_conflict(self, mock_attach):
+        body = {'volumeAttachment': {'volumeId': FAKE_UUID_A}}
+        self.assertRaises(webob.exc.HTTPConflict, self.attachments.create,
+                          self.req, FAKE_UUID, body=body)
+
     def test_attach_volume_without_volumeId(self):
         self.stub_out('nova.compute.api.API.attach_volume',
                       lambda self, context, instance, volume_id, device,

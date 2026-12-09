@@ -243,6 +243,25 @@ class BlockDeviceMapping(base.NovaPersistentObject, base.NovaObject,
         db.block_device_mapping_destroy(self._context, self.id)
         delattr(self, base.get_attrname('id'))
 
+    # NOTE(leust): Not remotable, to keep upstream's object version, so
+    # nova-compute must not call it.
+    def destroy_if_unattached(self):
+        """Destroy the BDM unless it has an attachment_id or connection_info.
+
+        The database decides this in one statement, so a concurrent save()
+        of an attachment_id either wins or fails with BDMNotFound.
+
+        :returns: True if the BDM was destroyed.
+        """
+        if not self.obj_attr_is_set('id'):
+            raise exception.ObjectActionError(action='destroy',
+                                              reason='already destroyed')
+        destroyed = db.block_device_mapping_destroy_if_unattached(
+            self._context, self.id)
+        if destroyed:
+            delattr(self, base.get_attrname('id'))
+        return destroyed
+
     @base.remotable
     def save(self):
         updates = self.obj_get_changes()

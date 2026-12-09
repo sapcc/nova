@@ -649,6 +649,193 @@ class _ComputeAPIUnitTestMixIn(object):
                 str(ex)
             )
 
+    def _create_volume_bdm_obj(self, instance_uuid, volume_id, **values):
+        values.setdefault('attachment_id', None)
+        values.setdefault('connection_info', None)
+        return objects.BlockDeviceMapping(
+            self.context, id=1, uuid=uuids.bdm, instance_uuid=instance_uuid,
+            volume_id=volume_id, source_type='volume',
+            destination_type='volume', created_at=timeutils.utcnow(),
+            **values)
+
+    @ddt.data((False, True), (False, False), (True, True))
+    @ddt.unpack
+    @mock.patch.object(compute_api.API, '_record_action_start')
+    @mock.patch.object(compute_rpcapi.ComputeAPI, 'reserve_block_device_name')
+    @mock.patch.object(objects.BlockDeviceMapping, 'destroy_if_unattached',
+                       return_value=True)
+    @mock.patch.object(objects.BlockDeviceMappingList, 'get_by_volume')
+    @mock.patch.object(compute_rpcapi.ComputeAPI, 'attach_volume')
+    def test_attach_volume_unattached_bdm(
+        self, multiattach, own_instance, mock_attach, mock_get_by_volume,
+        mock_destroy, mock_reserve, mock_record
+    ):
+        instance = self._create_instance_obj()
+        volume = {'id': uuids.volume, 'multiattach': multiattach}
+        bdm_instance_uuid = instance.uuid if own_instance else uuids.other
+        mock_get_by_volume.return_value = objects.BlockDeviceMappingList(
+            objects=[self._create_volume_bdm_obj(bdm_instance_uuid,
+                                                 volume['id'])])
+        fake_bdm = mock.MagicMock(spec=objects.BlockDeviceMapping)
+        mock_reserve.return_value = fake_bdm
+
+        with mock.patch.object(self.compute_api, 'volume_api',
+                               mock.MagicMock(spec=cinder.API)) as mock_v_api:
+            mock_v_api.get.return_value = volume
+            mock_v_api.attachment_create.return_value = \
+                {'id': uuids.attachment_id}
+            self.compute_api.attach_volume(
+                self.context, instance, volume['id'],
+                supports_multiattach=True)
+
+        mock_destroy.assert_called_once_with()
+        mock_attach.assert_called_once_with(self.context, instance, fake_bdm)
+
+    @ddt.data({'connection_info': '{"fake": "connection"}'},
+              {'attachment_id': uuids.attachment_id})
+    @ddt.unpack
+    @mock.patch.object(compute_rpcapi.ComputeAPI, 'reserve_block_device_name')
+    @mock.patch.object(objects.BlockDeviceMapping, 'destroy_if_unattached')
+    @mock.patch.object(objects.BlockDeviceMappingList, 'get_by_volume')
+    def test_attach_volume_attached_bdm_kept(
+        self, mock_get_by_volume, mock_destroy, mock_reserve, **values
+    ):
+        instance = self._create_instance_obj()
+        volume = {'id': uuids.volume, 'multiattach': False}
+        mock_get_by_volume.return_value = objects.BlockDeviceMappingList(
+            objects=[self._create_volume_bdm_obj(
+                uuids.other, volume['id'], **values)])
+
+        with mock.patch.object(self.compute_api, 'volume_api',
+                               mock.MagicMock(spec=cinder.API)) as mock_v_api:
+            mock_v_api.get.return_value = volume
+            self.assertRaises(exception.InvalidVolume,
+                              self.compute_api.attach_volume,
+                              self.context, instance, volume['id'])
+
+        mock_destroy.assert_not_called()
+        mock_reserve.assert_not_called()
+
+    @mock.patch.object(compute_api.API, '_record_action_start')
+    @mock.patch.object(compute_rpcapi.ComputeAPI, 'reserve_block_device_name')
+    @mock.patch.object(objects.BlockDeviceMapping, 'destroy_if_unattached')
+    @mock.patch.object(objects.BlockDeviceMappingList, 'get_by_volume')
+    @mock.patch.object(compute_rpcapi.ComputeAPI, 'attach_volume')
+    def test_attach_volume_multiattach_unattached_bdm_other_instance_kept(
+        self, mock_attach, mock_get_by_volume, mock_destroy, mock_reserve,
+        mock_record
+    ):
+        instance = self._create_instance_obj()
+        volume = {'id': uuids.volume, 'multiattach': True}
+        mock_get_by_volume.return_value = objects.BlockDeviceMappingList(
+            objects=[self._create_volume_bdm_obj(uuids.other, volume['id'])])
+        fake_bdm = mock.MagicMock(spec=objects.BlockDeviceMapping)
+        mock_reserve.return_value = fake_bdm
+
+        with mock.patch.object(self.compute_api, 'volume_api',
+                               mock.MagicMock(spec=cinder.API)) as mock_v_api:
+            mock_v_api.get.return_value = volume
+            mock_v_api.attachment_create.return_value = \
+                {'id': uuids.attachment_id}
+            self.compute_api.attach_volume(
+                self.context, instance, volume['id'],
+                supports_multiattach=True)
+
+        mock_destroy.assert_not_called()
+        mock_attach.assert_called_once_with(self.context, instance, fake_bdm)
+
+    @mock.patch.object(compute_rpcapi.ComputeAPI, 'reserve_block_device_name')
+    @mock.patch.object(objects.BlockDeviceMapping, 'destroy_if_unattached',
+                       return_value=False)
+    @mock.patch.object(objects.BlockDeviceMappingList, 'get_by_volume')
+    def test_attach_volume_unattached_bdm_attached_meanwhile(
+        self, mock_get_by_volume, mock_destroy, mock_reserve
+    ):
+        instance = self._create_instance_obj()
+        volume = {'id': uuids.volume, 'multiattach': False}
+        mock_get_by_volume.return_value = objects.BlockDeviceMappingList(
+            objects=[self._create_volume_bdm_obj(instance.uuid,
+                                                 volume['id'])])
+
+        with mock.patch.object(self.compute_api, 'volume_api',
+                               mock.MagicMock(spec=cinder.API)) as mock_v_api:
+            mock_v_api.get.return_value = volume
+            self.assertRaises(exception.InvalidVolume,
+                              self.compute_api.attach_volume,
+                              self.context, instance, volume['id'])
+
+        mock_destroy.assert_called_once_with()
+        mock_reserve.assert_not_called()
+
+    @ddt.data(True, False)
+    @mock.patch.object(compute_rpcapi.ComputeAPI, 'reserve_block_device_name')
+    @mock.patch.object(objects.BlockDeviceMappingList, 'get_by_volume',
+                       side_effect=exception.VolumeBDMNotFound(
+                           volume_id=uuids.volume))
+    @mock.patch.object(compute_rpcapi.ComputeAPI, 'attach_volume')
+    def test_attach_volume_bdm_destroyed_meanwhile(
+        self, attachment_created, mock_attach, mock_get_by_volume,
+        mock_reserve
+    ):
+        instance = self._create_instance_obj()
+        volume = {'id': uuids.volume, 'multiattach': False}
+        fake_bdm = mock.MagicMock(spec=objects.BlockDeviceMapping)
+        # The first save() stores delete_on_termination, the second one the
+        # attachment_id.
+        if attachment_created:
+            fake_bdm.save.side_effect = [None, exception.BDMNotFound(id=1)]
+        else:
+            fake_bdm.save.side_effect = exception.BDMNotFound(id=1)
+        mock_reserve.return_value = fake_bdm
+
+        with mock.patch.object(self.compute_api, 'volume_api',
+                               mock.MagicMock(spec=cinder.API)) as mock_v_api:
+            mock_v_api.get.return_value = volume
+            mock_v_api.attachment_create.return_value = \
+                {'id': uuids.attachment_id}
+            self.assertRaises(exception.VolumeAttachConflict,
+                              self.compute_api.attach_volume,
+                              self.context, instance, volume['id'])
+
+        if attachment_created:
+            mock_v_api.attachment_delete.assert_called_once_with(
+                self.context, uuids.attachment_id)
+        else:
+            mock_v_api.attachment_create.assert_not_called()
+            mock_v_api.attachment_delete.assert_not_called()
+        mock_attach.assert_not_called()
+
+    @mock.patch.object(objects.BlockDeviceMapping, 'destroy')
+    @mock.patch.object(objects.BlockDeviceMapping, 'save',
+                       side_effect=exception.BDMNotFound(id=1))
+    @mock.patch.object(objects.BlockDeviceMappingList, 'get_by_volume',
+                       side_effect=exception.VolumeBDMNotFound(
+                           volume_id=uuids.volume))
+    def test_attach_volume_shelved_offloaded_bdm_destroyed_meanwhile(
+        self, mock_get_by_volume, mock_save, mock_destroy
+    ):
+        def fake_create(bdm):
+            bdm.id = 1
+            bdm.uuid = uuids.bdm
+
+        self.stub_out('nova.objects.BlockDeviceMapping.create', fake_create)
+        instance = self._create_instance_obj(
+            params={'vm_state': vm_states.SHELVED_OFFLOADED})
+        volume = {'id': uuids.volume, 'multiattach': False}
+
+        with mock.patch.object(self.compute_api, 'volume_api',
+                               mock.MagicMock(spec=cinder.API)) as mock_v_api:
+            mock_v_api.get.return_value = volume
+            mock_v_api.attachment_create.return_value = \
+                {'id': uuids.attachment_id}
+            self.assertRaises(exception.VolumeAttachConflict,
+                              self.compute_api.attach_volume,
+                              self.context, instance, volume['id'])
+
+        mock_v_api.attachment_delete.assert_called_once_with(
+            self.context, uuids.attachment_id)
+        mock_v_api.attachment_complete.assert_not_called()
+
     def test_suspend(self):
         # Ensure instance can be suspended.
         instance = self._create_instance_obj()

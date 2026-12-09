@@ -5115,8 +5115,33 @@ class API:
                 device_type=device_type, tag=tag,
                 multiattach=volume['multiattach'])
             volume_bdm.delete_on_termination = delete_on_termination
-            volume_bdm.save()
+            try:
+                volume_bdm.save()
+            except exception.BDMNotFound:
+                # Deleted by another attach of the volume, see
+                # _destroy_unattached_volume_bdm.
+                raise exception.VolumeAttachConflict(volume_id=volume_id)
         return volume_bdm
+
+    @staticmethod
+    def _destroy_unattached_volume_bdm(volume, instance, bdm):
+        """Destroy a volume BDM without attachment that blocks this attach.
+
+        :returns: True if the BDM was destroyed
+        """
+        if volume.get('multiattach') and bdm.instance_uuid != instance.uuid:
+            return False
+        if bdm.attachment_id is not None or bdm.connection_info is not None:
+            return False
+        if not bdm.destroy_if_unattached():
+            return False
+        LOG.warning('Deleted block device mapping %(bdm_id)s of volume '
+                    '%(volume_id)s, created at %(created_at)s, because it '
+                    'has no attachment and blocks attaching the volume.',
+                    {'bdm_id': bdm.uuid, 'volume_id': bdm.volume_id,
+                     'created_at': bdm.created_at},
+                    instance_uuid=bdm.instance_uuid)
+        return True
 
     def _check_volume_already_attached(
         self,
@@ -5147,6 +5172,11 @@ class API:
             bdms = objects.BlockDeviceMappingList.get_by_volume(
                 context, volume['id'])
         except exception.VolumeBDMNotFound:
+            return
+
+        bdms = [b for b in bdms if not self._destroy_unattached_volume_bdm(
+            volume, instance, b)]
+        if not bdms:
             return
 
         # Fail if the volume isn't multiattach but BDMs already exist
@@ -5202,7 +5232,19 @@ class API:
         # been created in that same cell so updating here in that case
         # is "ok".
         if bdm.obj_attr_is_set('id'):
-            bdm.save()
+            try:
+                bdm.save()
+            except exception.BDMNotFound:
+                # See _create_volume_bdm.
+                LOG.info('Block device mapping %(bdm_id)s of volume '
+                         '%(volume_id)s was deleted before its attachment '
+                         '%(attachment_id)s was saved. Deleting the '
+                         'attachment.',
+                         {'bdm_id': bdm.uuid, 'volume_id': volume_id,
+                          'attachment_id': attachment_id},
+                         instance=instance)
+                self.volume_api.attachment_delete(context, attachment_id)
+                raise exception.VolumeAttachConflict(volume_id=volume_id)
 
     # TODO(stephenfin): Fold this back in now that cells v1 no longer needs to
     # override it.

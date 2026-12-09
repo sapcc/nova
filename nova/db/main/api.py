@@ -3023,6 +3023,21 @@ def block_device_mapping_destroy(context, bdm_id):
 
 @require_context
 @pick_context_manager_writer
+def block_device_mapping_destroy_if_unattached(context, bdm_id):
+    """Destroy the block device mapping unless it is attached.
+
+    :returns: True if the block device mapping was destroyed.
+    """
+    count = _block_device_mapping_get_query(context).\
+            filter_by(id=bdm_id).\
+            filter_by(attachment_id=None).\
+            filter_by(connection_info=None).\
+            soft_delete()
+    return count == 1
+
+
+@require_context
+@pick_context_manager_writer
 def block_device_mapping_destroy_by_instance_and_volume(
     context, instance_uuid, volume_id,
 ):

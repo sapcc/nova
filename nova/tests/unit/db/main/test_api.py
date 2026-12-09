@@ -4816,6 +4816,36 @@ class BlockDeviceMappingTestCase(test.TestCase):
                                                           bdm['instance_uuid'])
         self.assertEqual(len(bdm), 0)
 
+    def test_block_device_mapping_destroy_if_unattached(self):
+        bdm = self._create_bdm({})
+        self.assertTrue(db.block_device_mapping_destroy_if_unattached(
+            self.ctxt, bdm['id']))
+        bdms = db.block_device_mapping_get_all_by_instance(
+            self.ctxt, bdm['instance_uuid'])
+        self.assertEqual(0, len(bdms))
+
+    def test_block_device_mapping_destroy_if_unattached_attachment_id(self):
+        bdm = self._create_bdm({'attachment_id': uuidsentinel.attachment})
+        self.assertFalse(db.block_device_mapping_destroy_if_unattached(
+            self.ctxt, bdm['id']))
+        bdms = db.block_device_mapping_get_all_by_instance(
+            self.ctxt, bdm['instance_uuid'])
+        self.assertEqual(1, len(bdms))
+
+    def test_block_device_mapping_destroy_if_unattached_connection_info(self):
+        bdm = self._create_bdm({'connection_info': '{"fake": "connection"}'})
+        self.assertFalse(db.block_device_mapping_destroy_if_unattached(
+            self.ctxt, bdm['id']))
+        bdms = db.block_device_mapping_get_all_by_instance(
+            self.ctxt, bdm['instance_uuid'])
+        self.assertEqual(1, len(bdms))
+
+    def test_block_device_mapping_destroy_if_unattached_deleted(self):
+        bdm = self._create_bdm({})
+        db.block_device_mapping_destroy(self.ctxt, bdm['id'])
+        self.assertFalse(db.block_device_mapping_destroy_if_unattached(
+            self.ctxt, bdm['id']))
+
     def test_block_device_mapping_destroy_by_instance_and_volume(self):
         vol_id1 = '69f5c254-1a5b-4fff-acf7-cb369904f58f'
         vol_id2 = '69f5c254-1a5b-4fff-acf7-cb369904f59f'
