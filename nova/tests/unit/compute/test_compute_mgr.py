@@ -22,6 +22,7 @@ from unittest import mock
 from cinderclient import exceptions as cinder_exception
 from cursive import exception as cursive_exception
 import ddt
+import eventlet
 from eventlet import event as eventlet_event
 from eventlet import timeout as eventlet_timeout
 from keystoneauth1 import exceptions as keystone_exception
@@ -847,6 +848,46 @@ class ComputeManagerUnitTestCase(test.NoDBTestCase,
             self.compute.reserve_block_device_name,
                 self.context, instance, None, "myinstanceuuid",
                 None, None, 'foo', False)
+
+    @mock.patch.object(compute_utils, 'add_instance_fault_from_exc',
+                       new=mock.Mock())
+    def test_reserve_block_device_name_concurrent_same_volume(self):
+        instance = fake_instance.fake_instance_obj(self.context)
+        created = []
+
+        def fake_get_by_instance_uuid(context, instance_uuid):
+            bdms = objects.BlockDeviceMappingList(objects=list(created))
+            # Yield like a DB query does, so the other reserve can run.
+            eventlet.sleep(0)
+            return bdms
+
+        def fake_create(bdm):
+            created.append(bdm)
+
+        def reserve():
+            try:
+                return self.compute.reserve_block_device_name(
+                    self.context, instance, None, uuids.volume_id, None, None,
+                    None, False)
+            except exception.InvalidVolume as e:
+                return e
+
+        with test.nested(
+                mock.patch.object(objects.BlockDeviceMappingList,
+                                  'get_by_instance_uuid',
+                                  side_effect=fake_get_by_instance_uuid),
+                mock.patch.object(objects.BlockDeviceMapping, 'create',
+                                  new=fake_create),
+                mock.patch.dict(self.compute.driver.capabilities,
+                                driver_specific_device_name=False)):
+            threads = [eventlet.spawn(reserve) for _ in range(2)]
+            results = [t.wait() for t in threads]
+
+        self.assertEqual(1, len(created))
+        self.assertIn(created[0], results)
+        self.assertEqual(
+            1, len([r for r in results
+                    if isinstance(r, exception.InvalidVolume)]))
 
     @mock.patch.object(objects.Instance, 'save')
     @mock.patch.object(time, 'sleep')
