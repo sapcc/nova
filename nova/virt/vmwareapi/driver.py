@@ -1272,10 +1272,8 @@ class VMwareVCDriver(driver.ComputeDriver):
                 migrate_data.vif_infos = target.get_vif_info(context,
                     vif_model=vif_model, network_info=dest_network_info)
 
-            self._vmops.live_migration(context, instance, migrate_data,
-                                       volumes, original_cdroms)
-            LOG.info("Migration operation completed", instance=instance)
-            post_method(context, instance, dest, block_migration, migrate_data)
+            new_cdroms = self._vmops.live_migration(
+                context, instance, migrate_data, volumes, original_cdroms)
         except Exception:
             LOG.exception("Failed due to an exception", instance=instance)
             with excutils.save_and_reraise_exception():
@@ -1287,6 +1285,18 @@ class VMwareVCDriver(driver.ComputeDriver):
                           "for instance: %s", instance["name"],
                           instance=instance)
                 recover_method(context, instance, dest, migrate_data)
+
+        # The VM runs on the destination now. Errors below must not
+        # trigger the recovery, and post_method must still record the
+        # new host; they are re-raised afterwards.
+        try:
+            self._vmops.finish_live_migration(
+                context, instance, migrate_data, original_cdroms,
+                new_cdroms)
+        finally:
+            LOG.info("Migration operation completed", instance=instance)
+            post_method(context, instance, dest, block_migration,
+                        migrate_data)
 
     def _get_volume_mappings(self, context, instance):
         """Returns a mapping for all the devices with volumes to

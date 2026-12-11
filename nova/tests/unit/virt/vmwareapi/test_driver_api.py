@@ -2704,6 +2704,75 @@ class VMwareAPIVMTestCase(test.NoDBTestCase,
         mock_reconfigure_vm_device_change.assert_called()
         recover_method.assert_called()
 
+    @mock.patch.object(vmops.VMwareVMOps, 'reconfigure_vm_device_change')
+    @mock.patch.object(vm_util, 'relocate_vm')
+    @mock.patch.object(vm_util, 'get_hardware_devices')
+    @mock.patch.object(oslo_vim_util, 'deserialize_object')
+    @mock.patch.object(driver.VMwareVCDriver, '_get_volume_mappings',
+                       return_value={})
+    def test_live_migration_post_task_state_error(
+            self, get_volume_mappings, deserialize_object,
+            get_hardware_devices, relocate_vm, mock_reconfigure):
+        self._create_instance()
+        migrate_data = self._create_live_migrate_data()
+        deserialize_object.return_value = mock.Mock(
+            datastore=mock.sentinel.datastore)
+        get_hardware_devices.return_value = []
+
+        error = exception.UnexpectedTaskStateError(
+            instance_uuid=self.instance.uuid,
+            expected=task_states.MIGRATING, actual=None)
+        post_method = mock.Mock(side_effect=error)
+        recover_method = mock.Mock()
+
+        with mock.patch.object(vm_util, 'get_vm_ref',
+                               return_value=mock.sentinel.vm_ref):
+            e = self.assertRaises(
+                exception.UnexpectedTaskStateError,
+                self.conn.live_migration, self.context, self.instance,
+                'fake_dest', post_method, recover_method,
+                migrate_data=migrate_data)
+
+        self.assertIs(error, e)
+        relocate_vm.assert_called_once()
+        post_method.assert_called_once_with(
+            self.context, self.instance, 'fake_dest', False, migrate_data)
+        recover_method.assert_not_called()
+        mock_reconfigure.assert_not_called()
+
+    @mock.patch.object(vmops.VMwareVMOps, 'reconfigure_vm_device_change')
+    @mock.patch.object(driver.VMwareVCDriver, '_get_volume_mappings',
+                       return_value={})
+    def test_live_migration_finish_error_after_relocate(
+            self, get_volume_mappings, mock_reconfigure):
+        self._create_instance()
+        migrate_data = self._create_live_migrate_data()
+        error = test.TestingException('finish failed')
+        post_method = mock.Mock()
+        recover_method = mock.Mock()
+
+        with test.nested(
+                mock.patch.object(self.conn._vmops, 'live_migration',
+                                  return_value=[]),
+                mock.patch.object(self.conn._vmops,
+                                  'finish_live_migration',
+                                  side_effect=error),
+        ) as (mock_live_migration, mock_finish_live_migration):
+            raised = self.assertRaises(
+                test.TestingException, self.conn.live_migration,
+                self.context, self.instance, 'fake_dest', post_method,
+                recover_method, migrate_data=migrate_data)
+
+        self.assertIs(error, raised)
+        mock_live_migration.assert_called_once_with(
+            self.context, self.instance, migrate_data, {}, [])
+        mock_finish_live_migration.assert_called_once_with(
+            self.context, self.instance, migrate_data, [], [])
+        post_method.assert_called_once_with(
+            self.context, self.instance, 'fake_dest', False, migrate_data)
+        recover_method.assert_not_called()
+        mock_reconfigure.assert_not_called()
+
     def test_rollback_live_migration_at_destination(self):
         self._create_instance()
         block_device_info = self._create_block_device_info()
