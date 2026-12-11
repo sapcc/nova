@@ -1279,8 +1279,13 @@ class VMwareVCDriver(driver.ComputeDriver):
         except Exception:
             LOG.exception("Failed due to an exception", instance=instance)
             with excutils.save_and_reraise_exception():
-                self._vmops.reconfigure_vm_device_change(context, instance,
-                    original_cdroms)
+                try:
+                    self._vmops.reconfigure_vm_device_change(
+                        context, instance, original_cdroms)
+                except Exception:
+                    LOG.exception("Failed to restore source CD-ROMs during "
+                                  "live migration recovery",
+                                  instance=instance)
                 # We are still in the task-state migrating, so cannot
                 # recover the DRS settings. We rely on the sync to do that
                 LOG.debug("Calling live migration recover_method "

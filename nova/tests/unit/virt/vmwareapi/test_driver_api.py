@@ -2704,6 +2704,41 @@ class VMwareAPIVMTestCase(test.NoDBTestCase,
         mock_reconfigure_vm_device_change.assert_called()
         recover_method.assert_called()
 
+    @mock.patch.object(driver, 'LOG')
+    @mock.patch.object(vmops.VMwareVMOps,
+        'reconfigure_vm_device_change')
+    @mock.patch.object(vmops.VMwareVMOps,
+        'live_migration')
+    @mock.patch.object(driver.VMwareVCDriver, '_get_volume_mappings',
+                       return_value={})
+    def test_live_migration_failure_source_restore_error(
+            self, volumes_to_devices, mock_live_migration,
+            mock_reconfigure, mock_log):
+        self._create_instance()
+        migrate_data = self._create_live_migrate_data()
+
+        error = test.TestingException('migration failed')
+        mock_live_migration.side_effect = error
+        mock_reconfigure.side_effect = test.TestingException(
+            'source restore failed')
+
+        post_method = mock.Mock()
+        recover_method = mock.Mock()
+
+        raised = self.assertRaises(
+            test.TestingException,
+            self.conn.live_migration, self.context, self.instance,
+            'fake_dest', post_method, recover_method,
+            migrate_data=migrate_data)
+
+        self.assertIs(error, raised)
+        post_method.assert_not_called()
+        recover_method.assert_called_once_with(
+            self.context, self.instance, 'fake_dest', migrate_data)
+        mock_log.exception.assert_any_call(
+            "Failed to restore source CD-ROMs during live migration "
+            "recovery", instance=self.instance)
+
     def test_rollback_live_migration_at_destination(self):
         self._create_instance()
         block_device_info = self._create_block_device_info()
