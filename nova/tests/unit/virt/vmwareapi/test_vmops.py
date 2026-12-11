@@ -18,6 +18,7 @@ import time
 from unittest import mock
 
 import ddt
+import oslo_messaging as messaging
 from oslo_utils.fixture import uuidsentinel as uuids
 from oslo_utils import units
 from oslo_utils import uuidutils
@@ -5347,3 +5348,203 @@ class VMwareVMOpsTestCase(test.TestCase):
         self.assertEqual(68719476736, result['size_bytes'])
         self.assertEqual(68719476736,
                          result['rollback']['capacity_in_bytes'])
+
+    def _make_live_migration_data(self, is_same_vcenter=False):
+        data = objects.migrate_data.VMwareLiveMigrateData()
+        data.is_same_vcenter = is_same_vcenter
+        data.instance_already_migrated = False
+        data.vif_infos = []
+        relocate_defaults = {
+            "relocate_spec": {
+                "pool": {"_type": "Resgroup", "value": "resgroup-0"},
+                "datastore": {"_type": "Datastore", "value": "datastore-0"},
+                "host": {"_type": "Host", "value": "host-0"},
+                "folder": {"_type": "Folder", "value": "folder-0"},
+            },
+        }
+        if not is_same_vcenter:
+            relocate_defaults["service"] = {
+                "url": "https://otherhost.test",
+                "instance_uuid": "uuid",
+                "ssl_thumbprint": "sha1thumbprint",
+                "credentials": {
+                    "_type": "ServiceLocatorNamePassword",
+                    "username": "username",
+                    "password": "password",
+                },
+            }
+        data.relocate_defaults = relocate_defaults
+        data.migration = objects.Migration(
+            source_compute='source',
+            dest_compute='source' if is_same_vcenter else 'dest')
+        return data
+
+    def _make_config_drive_cdrom(self):
+        # The generic fake factory returns a plain DataObject, so build the
+        # class name the production code inspects explicitly.
+        cdrom = vmwareapi_fake.DataObject()
+        cdrom.__class__ = type('VirtualCdrom',
+                               (vmwareapi_fake.DataObject,), {})
+        cdrom.key = 3000
+        cdrom.controllerKey = 200
+        cdrom.unitNumber = 0
+        cdrom.connectable = mock.Mock(connected=False)
+        cdrom.backing = vmwareapi_fake.DataObject()
+        cdrom.backing.datastore = self._ds.ref
+        cdrom.backing.fileName = '[ds1] vm/configdrive.iso'
+        return cdrom
+
+    def test_finish_live_migration(self):
+        migrate_data = self._make_live_migration_data(is_same_vcenter=True)
+        cdrom = self._make_config_drive_cdrom()
+
+        with test.nested(
+                mock.patch.object(vm_util, 'get_vm_ref',
+                                  return_value=mock.sentinel.vm_ref),
+                mock.patch.object(vm_util, 'get_hardware_devices',
+                                  return_value=[cdrom]),
+                mock.patch.object(vm_util, 'relocate_vm'),
+                mock.patch.object(vutil, 'deserialize_object',
+                                  return_value=mock.Mock(
+                                      datastore=self._ds.ref)),
+                mock.patch.object(vmops.VMwareVMOps,
+                                  '_disconnect_and_copy_cdrom',
+                                  return_value='[ds2] vm/configdrive.iso'),
+                mock.patch.object(ds_util, 'get_dc_info',
+                                  return_value=self._dc_info),
+                mock.patch.object(ds_util, 'file_delete'),
+                mock.patch.object(self._vmops,
+                                  'reconfigure_vm_device_change'),
+        ) as (mock_get_vm_ref, mock_get_hardware_devices, mock_relocate,
+              mock_deserialize, mock_copy_cdrom, mock_get_dc_info,
+              mock_file_delete, mock_reconfigure):
+            trace = mock.Mock()
+            trace.attach_mock(mock_relocate, 'relocate')
+            trace.attach_mock(mock_file_delete, 'delete')
+            trace.attach_mock(mock_reconfigure, 'reattach')
+
+            original_cdroms = []
+            new_cdroms = self._vmops.live_migration(
+                self._context, self._instance, migrate_data, {},
+                original_cdroms)
+            # live_migration only relocates; cleanup is a separate step.
+            mock_file_delete.assert_not_called()
+            mock_reconfigure.assert_not_called()
+            self._vmops.finish_live_migration(
+                self._context, self._instance, migrate_data,
+                original_cdroms, new_cdroms)
+
+        self.assertEqual(['relocate', 'delete', 'reattach'],
+                         [c[0] for c in trace.mock_calls])
+        mock_file_delete.assert_called_once_with(
+            self._session, '[ds1] vm/configdrive.iso', self._dc_info.ref)
+        mock_reconfigure.assert_called_once_with(
+            self._context, self._instance, new_cdroms)
+        self.assertEqual('[ds2] vm/configdrive.iso',
+                         new_cdroms[0].device.backing.fileName)
+
+    @ddt.data('remote_error', 'messaging_timeout', 'nova_exception',
+              'local_vim')
+    def test_finish_live_migration_reattach_error(self, case):
+        if case == 'remote_error':
+            error = messaging.RemoteError()
+            is_same_vcenter = False
+        elif case == 'messaging_timeout':
+            error = messaging.MessagingTimeout()
+            is_same_vcenter = False
+        elif case == 'nova_exception':
+            error = exception.InstanceNotFound(
+                instance_id=self._instance.uuid)
+            is_same_vcenter = False
+        else:
+            error = vexc.VimException('reconfigure failed')
+            is_same_vcenter = True
+
+        migrate_data = self._make_live_migration_data(
+            is_same_vcenter=is_same_vcenter)
+        original_cdroms = [mock.sentinel.original_cdrom]
+        new_cdroms = [mock.sentinel.new_cdrom]
+        target = mock.Mock()
+        target.reconfigure_vm_device_change.side_effect = error
+
+        with test.nested(
+                mock.patch.object(vmops, 'VmwareRpcApi',
+                                  return_value=target),
+                mock.patch.object(self._vmops,
+                                  'delete_config_drive_files'),
+                mock.patch.object(self._vmops,
+                                  'reconfigure_vm_device_change',
+                                  side_effect=error),
+        ) as (mock_rpc_api, mock_delete, mock_local_reconfigure):
+            reconfigure = (mock_local_reconfigure if is_same_vcenter
+                           else target.reconfigure_vm_device_change)
+            trace = mock.Mock()
+            trace.attach_mock(mock_delete, 'delete')
+            trace.attach_mock(reconfigure, 'reattach')
+
+            self._vmops.finish_live_migration(
+                self._context, self._instance, migrate_data,
+                original_cdroms, new_cdroms)
+
+        mock_delete.assert_called_once_with(
+            self._context, self._instance, original_cdroms)
+        reconfigure.assert_called_once_with(
+            self._context, self._instance, new_cdroms)
+        self.assertEqual(['delete', 'reattach'],
+                         [c[0] for c in trace.mock_calls])
+        self.assertIn(
+            "Failed to reconfiguring cdroms. Swallowing error as we can't "
+            "go back now", self.stdlog.logger.output)
+
+    def test_finish_live_migration_reattach_unexpected_error(self):
+        migrate_data = self._make_live_migration_data(is_same_vcenter=True)
+        original_cdroms = [mock.sentinel.original_cdrom]
+        new_cdroms = [mock.sentinel.new_cdrom]
+        error = TypeError('unexpected')
+
+        with test.nested(
+                mock.patch.object(self._vmops,
+                                  'delete_config_drive_files'),
+                mock.patch.object(self._vmops,
+                                  'reconfigure_vm_device_change',
+                                  side_effect=error),
+        ) as (mock_delete, mock_reconfigure):
+            trace = mock.Mock()
+            trace.attach_mock(mock_delete, 'delete')
+            trace.attach_mock(mock_reconfigure, 'reattach')
+
+            raised = self.assertRaises(
+                TypeError, self._vmops.finish_live_migration,
+                self._context, self._instance, migrate_data,
+                original_cdroms, new_cdroms)
+
+        self.assertIs(error, raised)
+        mock_delete.assert_called_once_with(
+            self._context, self._instance, original_cdroms)
+        mock_reconfigure.assert_called_once_with(
+            self._context, self._instance, new_cdroms)
+        self.assertEqual(['delete', 'reattach'],
+                         [c[0] for c in trace.mock_calls])
+
+    @mock.patch.object(ds_util, 'file_delete')
+    @mock.patch.object(ds_util, 'get_dc_info')
+    def test_delete_config_drive_files_session_error(
+            self, mock_get_dc_info, mock_file_delete):
+        first = mock.Mock()
+        first.device.backing.datastore = self._ds.ref
+        first.device.backing.fileName = '[ds1] vm/configdrive.iso'
+        second = mock.Mock()
+        second.device.backing.datastore = mock.sentinel.other_ds
+        second.device.backing.fileName = '[ds2] vm/configdrive.iso'
+        mock_get_dc_info.side_effect = [
+            vexc.VimConnectionException('session lost'), self._dc_info]
+
+        self._vmops.delete_config_drive_files(
+            self._context, self._instance, [first, second])
+
+        self.assertEqual(2, mock_get_dc_info.call_count)
+        mock_file_delete.assert_called_once_with(
+            self._session, '[ds2] vm/configdrive.iso', self._dc_info.ref)
+        self.assertIn(
+            "Cannot delete file '[ds1] vm/configdrive.iso'",
+            self.stdlog.logger.output)

@@ -6949,6 +6949,99 @@ class ComputeTestCase(BaseTestCase,
         # cleanup
         instance.destroy()
 
+    def test_live_migration_post_error_keeps_destination(self):
+        # A finalisation failure after a confirmed relocation must not reach
+        # _rollback_live_migration. The existing manager policy keeps the
+        # instance on the destination and puts it into ERROR, so prove that
+        # policy through the real VMware driver control flow.
+        # Imported here to avoid adding a module-level dependency on the
+        # VMware virt driver to these generic compute tests.
+        from nova.virt.vmwareapi.driver import VMwareVCDriver
+
+        c = context.get_admin_context()
+        instance = self._create_fake_instance_obj(
+            ctxt=c,
+            params={'host': self.compute.host, 'compute_id': 123,
+                    'vm_state': vm_states.ACTIVE,
+                    'task_state': task_states.MIGRATING})
+        expected_error = exception.UnexpectedTaskStateError(
+            instance_uuid=instance.uuid, expected=task_states.MIGRATING,
+            actual=None)
+        dest = 'desthost'
+        migration = objects.Migration(
+            c, uuid=uuids.migration, source_compute=self.compute.host,
+            dest_compute=dest)
+        migrate_data = migrate_data_obj.VMwareLiveMigrateData(
+            instance_already_migrated=False, is_same_vcenter=True, vifs=[],
+            migration=migration)
+
+        # Simulate an acknowledged relocation without constructing another
+        # VMware session: the real driver method gets a test-local mock as
+        # ``self`` which reports no volumes and a successful VMOps migration.
+        vmware_driver = mock.Mock()
+        vmware_driver._get_checked_volumes.return_value = {}
+        vmware_driver._vmops.api_for_migration.return_value = mock.Mock()
+        vmware_driver._vmops.live_migration.return_value = None
+
+        def fake_driver_live_migration(ctx, inst, destination, post_method,
+                                       recover_method, block_migration=False,
+                                       migrate_data=None):
+            VMwareVCDriver.live_migration(
+                vmware_driver, ctx, inst, destination, post_method,
+                recover_method, block_migration=block_migration,
+                migrate_data=migrate_data)
+
+        self.compute._waiting_live_migrations[instance.uuid] = (
+            migration, None)
+
+        with (
+            mock.patch.object(
+                objects.BlockDeviceMappingList, 'get_by_instance_uuid',
+                return_value=objects.BlockDeviceMappingList()),
+            mock.patch.object(self.compute, '_delete_dangling_bdms'),
+            mock.patch.object(
+                self.compute, '_do_pre_live_migration_from_source',
+                return_value=migrate_data),
+            mock.patch.object(
+                self.compute, '_post_live_migration',
+                side_effect=expected_error),
+            mock.patch.object(
+                self.compute, '_get_compute_info',
+                return_value=objects.ComputeNode(
+                    hypervisor_hostname='dest-node', id=456)),
+            mock.patch.object(
+                self.compute, '_rollback_live_migration',
+                side_effect=AssertionError(
+                    'Rollback after confirmed relocation')) as mock_rollback,
+            mock.patch.object(objects.Migration, 'save'),
+            mock.patch.object(
+                self.compute.driver, 'live_migration',
+                side_effect=fake_driver_live_migration)
+        ):
+            raised = self.assertRaises(
+                type(expected_error), self.compute._do_live_migration,
+                c, dest, instance, False, migration, migrate_data)
+
+            self.assertIs(expected_error, raised)
+            mock_rollback.assert_not_called()
+            self.assertEqual(
+                1, vmware_driver._vmops.live_migration.call_count)
+            self.assertEqual(
+                1, vmware_driver._vmops.finish_live_migration.call_count)
+            # The destructive source rollback callback never runs.
+            self.assertFalse(
+                vmware_driver._vmops.reconfigure_vm_device_change.called)
+
+        # The instance stays on the destination in ERROR, with the
+        # destination ownership recorded.
+        instance.refresh()
+        self.assertEqual(dest, instance.host)
+        self.assertEqual('dest-node', instance.node)
+        self.assertEqual(456, instance.compute_id)
+        self.assertEqual(vm_states.ERROR, instance.vm_state)
+        self.assertIsNone(instance.task_state)
+        self.assertEqual('error', migration.status)
+
     @mock.patch.object(compute_rpcapi.ComputeAPI,
                        'post_live_migration_at_destination')
     @mock.patch.object(compute_manager.InstanceEvents,

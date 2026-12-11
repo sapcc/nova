@@ -3688,8 +3688,13 @@ class VMwareVMOps(object):
             target.delete_config_drive_files(context, instance, new_cdroms)
             raise e
 
-        self.delete_config_drive_files(context, instance, original_cdroms)
+        return new_cdroms
 
+    def finish_live_migration(self, context, instance, migrate_data,
+                              original_cdroms, new_cdroms):
+        """Clean up after successful relocation; errors must not roll back."""
+        target = self.api_for_migration(migrate_data.migration)
+        self.delete_config_drive_files(context, instance, original_cdroms)
         if new_cdroms:
             # Technically a post-live-migration task, but we have no
             # way of passing those changes without API changes to the
@@ -3697,9 +3702,10 @@ class VMwareVMOps(object):
             try:
                 target.reconfigure_vm_device_change(context, instance,
                                                     new_cdroms)
-            except messaging.RemoteError:
-                # Failing now would stop the instance reflecting
-                # the new host
+            except (vexc.VMwareDriverException,
+                    messaging.MessagingException,
+                    exception.NovaException):
+                # The VM works without the CD-ROM until its next boot
                 LOG.exception("Failed to reconfiguring cdroms. "
                               "Swallowing error as we can't go back now",
                                instance=instance)
@@ -3719,7 +3725,7 @@ class VMwareVMOps(object):
                     continue
                 dc_info = ds_util.get_dc_info(self._session, datastore)
                 ds_util.file_delete(self._session, file_name, dc_info.ref)
-            except vexc.VimException:
+            except vexc.VMwareDriverException:
                 # No reason to error out the instance, as it is working
                 # but we need some visibility here for the operator
                 LOG.exception("Cannot delete file %r", file_name,
