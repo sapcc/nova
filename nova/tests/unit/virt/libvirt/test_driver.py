@@ -66,6 +66,7 @@ from nova.compute import task_states
 from nova.compute import utils as compute_utils
 from nova.compute import vm_states
 import nova.conf
+from nova.console import serial as serial_console
 from nova import context
 from nova.db import constants as db_const
 from nova.db.main import api as db
@@ -27534,6 +27535,87 @@ class LibvirtDriverTestCase(test.NoDBTestCase, TraitsComparisonMixin):
     def test_unrescue(self):
         instance = objects.Instance(uuid=uuids.instance, id=1)
         self._test_unrescue(instance)
+
+    @ddt.data('serial', 'console', 'alias', 'create_failure', 'exhausted')
+    def test_unrescue_serial_port_reallocated(self, scenario):
+        self.flags(enabled=True, port_range='10000:10003',
+                   group='serial_console')
+        self.useFixture(fixtures.MockPatchObject(
+            serial_console, 'ALLOCATED_PORTS', set()))
+        instance = objects.Instance(uuid=uuids.instance, id=1)
+        device = 'console' if scenario == 'console' else 'serial'
+        listener = (
+            '<{device} type="tcp">'
+            '<source mode="bind" host="127.0.0.1" service="{port}"/>'
+            '<target port="{target}"/></{device}>')
+        devices = listener.format(device=device, port=10000, target=0)
+        devices += listener.format(device=device, port=10001, target=1)
+        if scenario == 'alias':
+            devices += listener.format(device='console', port=10000, target=0)
+        devices += (
+            '<serial type="pty"><target port="2"/></serial>'
+            '<serial type="tcp"><source mode="connect" '
+            'host="127.0.0.1" service="12345"/></serial>')
+        xml = '<domain><name>original</name><devices>%s</devices></domain>'
+        xml = xml % devices
+        original_tree = etree.fromstring(xml)
+
+        def verify_port(host, port):
+            # Another domain took the original port while this VM was rescued.
+            if port == 10000:
+                raise exception.SocketPortInUseException(
+                    host=host, port=port, error='Address already in use')
+
+        def create_guest(context, restored_xml, guest_instance):
+            tree = etree.fromstring(restored_xml)
+            sources = tree.xpath(
+                './devices/*[@type="tcp"]/source[@mode="bind"]')
+            expected = ['10001', '10002']
+            if scenario == 'alias':
+                expected.append('10001')
+            self.assertEqual(expected, [s.get('service') for s in sources])
+            self.assertEqual({('127.0.0.1', 10001), ('127.0.0.1', 10002)},
+                             serial_console.ALLOCATED_PORTS)
+            # Only listening ports change; preserve all other saved XML.
+            original_sources = original_tree.xpath(
+                './devices/*[@type="tcp"]/source[@mode="bind"]')
+            for source, original in zip(sources, original_sources):
+                source.set('service', original.get('service'))
+            self.assertEqual(etree.tostring(original_tree),
+                             etree.tostring(tree))
+            if scenario == 'create_failure':
+                raise test.TestingException()
+
+        if scenario == 'exhausted':
+            self.flags(port_range='10000:10002', group='serial_console')
+        with test.nested(
+            mock.patch.object(libvirt_utils, 'load_file', return_value=xml),
+            mock.patch.object(self.drvr, '_destroy'),
+            mock.patch.object(self.drvr, '_create_guest',
+                              side_effect=create_guest),
+            mock.patch.object(serial_console, '_verify_port',
+                              side_effect=verify_port),
+            mock.patch.object(os, 'unlink'),
+            mock.patch.object(glob, 'iglob', return_value=[]),
+            mock.patch.object(self.drvr, '_lvm_disks', return_value=[]),
+            mock.patch.object(lvm, 'remove_volumes'),
+        ) as (_, destroy, create, _, unlink, _, _, _):
+            if scenario in ('create_failure', 'exhausted'):
+                error = (test.TestingException if scenario == 'create_failure'
+                         else exception.SocketPortRangeExhaustedException)
+                self.assertRaises(error, self.drvr.unrescue,
+                                  self.context, instance)
+                self.assertEqual(set(), serial_console.ALLOCATED_PORTS)
+                unlink.assert_not_called()
+            else:
+                self.drvr.unrescue(self.context, instance)
+                unlink.assert_called_once()
+            destroy.assert_called_once_with(instance)
+            if scenario == 'exhausted':
+                create.assert_not_called()
+            else:
+                create.assert_called_once_with(
+                    self.context, mock.ANY, instance)
 
     @mock.patch.object(rbd_utils.RBDDriver, '_destroy_volume')
     @mock.patch.object(rbd_utils.RBDDriver, '_disconnect_from_rados')

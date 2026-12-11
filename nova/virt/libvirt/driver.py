@@ -4740,7 +4740,30 @@ class LibvirtDriver(driver.ComputeDriver):
         xml = libvirt_utils.load_file(unrescue_xml_path)
 
         self._destroy(instance)
-        self._create_guest(context, xml, instance)
+        serial_ports = {}
+        try:
+            if CONF.serial_console.enabled:
+                # The original ports were released when entering rescue and
+                # may now belong to another guest. Preserve the saved domain
+                # configuration, but claim fresh ports for its TCP listeners.
+                tree = etree.fromstring(xml)
+                sources = tree.xpath(
+                    "./devices/serial[@type='tcp']/source[@mode='bind'] | "
+                    "./devices/console[@type='tcp']/source[@mode='bind']")
+                for source in sources:
+                    host = source.get('host')
+                    key = (host, source.get('service'))
+                    # Libvirt can expose a serial device through a console
+                    # alias. Both must keep using the same listener.
+                    if key not in serial_ports:
+                        serial_ports[key] = serial_console.acquire_port(host)
+                    source.set('service', str(serial_ports[key]))
+                xml = etree.tostring(tree, encoding='unicode')
+            self._create_guest(context, xml, instance)
+        except Exception:
+            with excutils.save_and_reraise_exception():
+                for (host, old_port), port in serial_ports.items():
+                    serial_console.release_port(host, port)
         os.unlink(unrescue_xml_path)
         rescue_files = os.path.join(instance_dir, "*.rescue")
         for rescue_file in glob.iglob(rescue_files):
